@@ -4651,7 +4651,7 @@ const GrandLivre = ({ transactionsGlobales }) => {
     return map[root] || 'Compte Général';
   };
 
-  const normaliserDateFR = (rawVal) => {
+const normaliserDateFR = (rawVal) => {
     if (!rawVal) return '';
     if (rawVal instanceof Date && !isNaN(rawVal)) {
       const safeDate = new Date(rawVal.getTime() + (12 * 60 * 60 * 1000));
@@ -4661,6 +4661,10 @@ const GrandLivre = ({ transactionsGlobales }) => {
       return `${d}/${m}/${y}`;
     }
     if (typeof rawVal === 'number') {
+      const numStr = String(rawVal);
+      if (/^\d{8}$/.test(numStr)) {
+        return `${numStr.slice(6, 8)}/${numStr.slice(4, 6)}/${numStr.slice(0, 4)}`;
+      }
       const jsDate = new Date(Math.round((rawVal - 25569) * 86400 * 1000));
       const safeDate = new Date(jsDate.getTime() + (12 * 60 * 60 * 1000));
       const d = String(safeDate.getUTCDate()).padStart(2, '0');
@@ -4670,6 +4674,12 @@ const GrandLivre = ({ transactionsGlobales }) => {
     }
     let str = String(rawVal).trim();
     str = str.split('T')[0];
+
+    // Format FEC / Logiciel de paie (ex: 20260731 -> 31/07/2026)
+    if (/^\d{8}$/.test(str)) {
+      return `${str.slice(6, 8)}/${str.slice(4, 6)}/${str.slice(0, 4)}`;
+    }
+
     str = str.replace(/-/g, '/');
     if (str.includes('/')) {
       const parts = str.split('/');
@@ -4690,6 +4700,9 @@ const GrandLivre = ({ transactionsGlobales }) => {
   const parseDateForSort = (dStr) => {
     if (!dStr) return 0;
     const str = String(dStr).trim();
+    if (/^\d{8}$/.test(str)) {
+      return new Date(parseInt(str.slice(0, 4), 10), parseInt(str.slice(4, 6), 10) - 1, parseInt(str.slice(6, 8), 10)).getTime();
+    }
     if (str.includes('/')) {
       const parts = str.split('/');
       if (parts.length === 3) {
@@ -5040,73 +5053,82 @@ const GrandLivre = ({ transactionsGlobales }) => {
     setActiveTab(null);
   };
 
-  const handleImportPaie = async (e) => {
+const handleImportPaie = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
     const batchId = 'batch_' + Date.now();
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      const lines = event.target.result.split('\n');
-      let count = 0;
-      let doublonsCount = 0;
+    // Lecture intelligente : teste UTF-8 strict, sinon bascule automatiquement sur Windows-1252
+    const buffer = await file.arrayBuffer();
+    let textContent;
+    try {
+      textContent = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    } catch {
+      textContent = new TextDecoder('windows-1252').decode(buffer);
+    }
 
-      for (let i = 1; i < lines.length; i++) {
-        const line = lines[i].trim();
-        if (!line) continue;
+    const lines = textContent.split('\n');
+    let count = 0;
+    let doublonsCount = 0;
 
-        const cols = line.split('\t');
-        if (cols.length >= 13) {
-          const rawDate = cols[3].trim();
-          const formattedDate = normaliserDateFR(rawDate);
-          const compteNum = cols[4] ? String(cols[4]).trim() : '';
-          const compteLib = cols[5] ? String(cols[5]).trim() : '';
-          const pieceRef = cols[8] ? String(cols[8]).trim() : '';
-          const ecritureLib = cols[10] ? String(cols[10]).trim() : '';
-          const debit = parseMontant(cols[11]);
-          const credit = parseMontant(cols[12]);
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
 
-          if (debit > 0 || credit > 0) {
-            const libelleFinal = `(PAIE) ${ecritureLib} - ${compteLib}`;
-            const mt = debit > 0 ? debit : credit;
+      const cols = line.split('\t');
+      if (cols.length >= 13) {
+        const rawDate = cols[3].trim();
+        const formattedDate = normaliserDateFR(rawDate);
+        const compteNum = cols[4] ? String(cols[4]).trim() : '';
+        const compteLib = cols[5] ? String(cols[5]).trim() : '';
+        const pieceRef = cols[8] ? String(cols[8]).trim() : '';
+        const ecritureLib = cols[10] ? String(cols[10]).trim() : '';
+        const debit = parseMontant(cols[11]);
+        const credit = parseMontant(cols[12]);
 
-            const isDuplicate = transactionsGlobales.some(t => t.date === formattedDate && t.libelle === libelleFinal && Math.abs(t.montant) === Math.abs(mt));
+        if (debit > 0 || credit > 0) {
+          const libelleFinal = `(PAIE) ${ecritureLib} - ${compteLib}`;
+          const mt = debit > 0 ? debit : credit;
 
-            if (isDuplicate) {
-              doublonsCount++;
-              continue;
-            }
+          const isDuplicate = transactionsGlobales.some(t => 
+            normaliserDateFR(t.date) === formattedDate && 
+            t.libelle === libelleFinal && 
+            Math.abs(t.montant) === Math.abs(mt)
+          );
 
-            const newTx = {
-              batchId: batchId, 
-              date: formattedDate,
-              libelle: libelleFinal,
-              montant: mt,
-              type: 'od',
-              compteDebit: debit > 0 ? compteNum : '',
-              compteCredit: credit > 0 ? compteNum : '',
-              reference: pieceRef,
-              typeOp: 'Paie',
-              projet: '',
-              commentaire: '',
-              date_creation: new Date().toISOString()
-            };
+          if (isDuplicate) {
+            doublonsCount++;
+            continue;
+          }
 
-            try {
-              await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'transactions'), newTx);
-              count++;
-            } catch(err) {
-              console.error(err);
-            }
+          const newTx = {
+            batchId: batchId, 
+            date: formattedDate,
+            libelle: libelleFinal,
+            montant: mt,
+            type: 'od',
+            compteDebit: debit > 0 ? compteNum : '',
+            compteCredit: credit > 0 ? compteNum : '',
+            reference: pieceRef,
+            typeOp: 'PAIE',
+            projet: '',
+            commentaire: '',
+            date_creation: new Date().toISOString()
+          };
+
+          try {
+            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'transactions'), newTx);
+            count++;
+          } catch(err) {
+            console.error(err);
           }
         }
       }
-      if (count > 0) setLastImportBatch({ batchId, target: 'firestore', source: 'Fiches de Paie', count });
-      alert(`${count} ligne(s) de paie intégrée(s) !${doublonsCount > 0 ? `\n(Sécurité : ${doublonsCount} doublon(s) existant(s) ignoré(s))` : ''}`);
-      if (fileInputPaieRef.current) fileInputPaieRef.current.value = '';
-      setActiveTab(null);
-    };
-    reader.readAsText(file, 'UTF-8');
+    }
+    if (count > 0) setLastImportBatch({ batchId, target: 'firestore', source: 'Fiches de Paie', count });
+    alert(`${count} ligne(s) de paie intégrée(s) !${doublonsCount > 0 ? `\n(Sécurité : ${doublonsCount} doublon(s) existant(s) ignoré(s))` : ''}`);
+    if (fileInputPaieRef.current) fileInputPaieRef.current.value = '';
+    setActiveTab(null);
   };
 
   const handleImportODMass = async (e) => {
